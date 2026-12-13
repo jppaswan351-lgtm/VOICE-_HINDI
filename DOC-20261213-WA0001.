@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="hi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Auto-Detect Voice to Hindi</title>
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, sans-serif; }
+    body {
+      margin: 0;
+      padding: 16px;
+      background: #0f172a;
+      color: #f8fafc;
+    }
+    .card {
+      max-width: 680px;
+      margin: 0 auto;
+      background: #1e293b;
+      border-radius: 14px;
+      padding: 16px;
+    }
+    h2 { margin: 0 0 12px; font-size: 20px; }
+    .row {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+    input, select, button {
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: none;
+      font-size: 15px;
+    }
+    input, select {
+      flex: 1;
+      min-width: 180px;
+      background: #334155;
+      color: #fff;
+    }
+    input::placeholder { color: #94a3b8; }
+    button { font-weight: 600; cursor: pointer; }
+    #startBtn { background: #22c55e; color: #052e16; }
+    #stopBtn { background: #ef4444; color: #fff; }
+    #clearBtn { background: #475569; color: #fff; }
+    #status {
+      font-size: 13px;
+      color: #93c5fd;
+      margin-bottom: 10px;
+    }
+    #hindiOut {
+      background: #0f172a;
+      border: 1px solid #334155;
+      border-radius: 10px;
+      padding: 14px;
+      min-height: 220px;
+      font-size: 20px;
+      line-height: 1.55;
+      color: #fde047;
+      white-space: pre-wrap;
+      overflow-y: auto;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>Auto-Detect Voice -&gt; Hindi</h2>
+
+    <div class="row">
+      <input id="apiKey" type="password" placeholder="Gemini API key paste karein" />
+      <select id="modelSelect">
+        <option value="gemini-flash-latest">gemini-flash-latest (Default)</option>
+        <option value="gemini-2.5-flash">gemini-2.5-flash</option>
+      </select>
+    </div>
+
+    <div class="row">
+      <button id="startBtn">Start Listening</button>
+      <button id="stopBtn">Stop</button>
+      <button id="clearBtn">Clear</button>
+    </div>
+
+    <div id="status">API key daal kar "Start Listening" dabayein.</div>
+    <div id="hindiOut"></div>
+  </div>
+
+  <script>
+    const apiKeyInput = document.getElementById("apiKey");
+    const modelSelect = document.getElementById("modelSelect");
+    const startBtn = document.getElementById("startBtn");
+    const stopBtn = document.getElementById("stopBtn");
+    const clearBtn = document.getElementById("clearBtn");
+    const statusEl = document.getElementById("status");
+    const hindiOut = document.getElementById("hindiOut");
+
+    const API_HOST = "https://googleapis.com";
+    const CHUNK_MS = 4000;
+
+    let micStream = null;
+    let isRunning = false;
+    let activeRecorder = null;
+    let chunkTimer = null;
+    let queue = Promise.resolve();
+
+    apiKeyInput.value = localStorage.getItem("gemini_api_key") || "";
+    apiKeyInput.addEventListener("input", () => {
+      localStorage.setItem("gemini_api_key", apiKeyInput.value.trim());
+    });
+
+    function getMimeType() {
+      const list = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"];
+      return list.find((t) => MediaRecorder.isTypeSupported(t)) || "";
+    }
+
+    function blobToBase64(blob) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onloadend = () => resolve(reader.result.split(",")[1]);
+        reader.onerror = reject;
+        reader.readAsDataURL(blob);
+      });
+    }
+
+    async function sendChunkToGemini(blob, mimeType) {
+      if (blob.size < 2500) return;
+      const key = apiKeyInput.value.trim();
+      const model = modelSelect.value;
+      const base64Audio = await blobToBase64(blob);
+      const cleanMime = mimeType.split(";")[0] || "audio/webm";
+
+      const endpoint =
+        "https://" + API_HOST + "/v1beta/models/" + model + ":generateContent";
+
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": key
+        },
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [
+                {
+                  text: "Is audio me kisi bhi bhasha (ya mixed bhasha) me jo bola gaya hai, use samajh kar sirf saaf aur natural Hindi (Devanagari script) me likho. Agar sirf shor ya khamoshi ho to bilkul khali response do."
+                },
+                {
+                  inline_data: {
+                    mime_type: cleanMime,
+                    data: base64Audio
+                  }
+                }
+              ]
+            }
+          ],
+          generationConfig: {
+            temperature: 0.1
+          }
+        })
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error?.message || "API request fail hui");
+      }
+
+      const text = (data.candidates?.[0]?.content?.parts || [])
+        .map((p) => p.text || "")
+        .join("")
+        .trim();
+
+      if (text) {
+        hindiOut.textContent += (hindiOut.textContent ? "\n" : "") + text;
+        hindiOut.scrollTop = hindiOut.scrollHeight;
+      }
+    }
+
+    function recordCycle(mimeType) {
+      if (!isRunning || !micStream) return;
+      const recorder = mimeType
+        ? new MediaRecorder(micStream, { mimeType })
+        : new MediaRecorder(micStream);
+      activeRecorder = recorder;
+      const parts = [];
+
+      recorder.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) parts.push(e.data);
+      };
+
+      recorder.onstop = () => {
+        const usedMime = recorder.mimeType || mimeType || "audio/webm";
+        const blob = new Blob(parts, { type: usedMime });
+        queue = queue
+          .then(() => sendChunkToGemini(blob, usedMime))
+          .catch((err) => {
+            statusEl.textContent = "Error: " + err.message;
+          });
+        if (isRunning) recordCycle(mimeType);
+      };
+
+      recorder.start();
+      chunkTimer = setTimeout(() => {
+        if (recorder.state === "recording") recorder.stop();
+      }, CHUNK_MS);
+    }
+
+    startBtn.addEventListener("click", async () => {
+      if (!apiKeyInput.value.trim()) {
+        statusEl.textContent = "Pehle Gemini API key paste karein.";
+        return;
+      }
+      if (isRunning) return;
+
+      try {
+        micStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true
+          }
+        });
+        isRunning = true;
+        statusEl.textContent = "Auto-detect chalu hai — kisi bhi bhasha me bolein...";
+        recordCycle(getMimeType());
+      } catch (err) {
+        statusEl.textContent = "Mic permission error: " + err.message;
+      }
+    });
+
+    stopBtn.addEventListener("click", () => {
+      isRunning = false;
+      clearTimeout(chunkTimer);
+      if (activeRecorder && activeRecorder.state === "recording") {
+        activeRecorder.stop();
+      }
+      if (micStream) {
+        micStream.getTracks().forEach((t) => t.stop());
+        micStream = null;
+      }
+      statusEl.textContent = "Listening band kar di gayi.";
+    });
+
+    clearBtn.addEventListener("click", () => {
+      hindiOut.textContent = "";
+    });
+  </script>
+</body>
+</html>
